@@ -376,6 +376,18 @@ def test_inline_assertion_read_ahead_and_delayed_eof(tmp_path):
     ScenarioRunner(scenario).run()
 
 
+def test_inline_assertion_drains_split_output_before_next_send(tmp_path):
+    scenario = tmp_path / "split.yaml"
+    scenario.write_text(yaml.safe_dump({
+        "command": ["sh", "-c", "read x; echo first; sleep 0.05; echo second; read y; echo third"],
+        "steps": [
+            {"send": "a", "expect_contains": "second"},
+            {"send": "b", "expect_output": "third"},
+        ],
+    }))
+    ScenarioRunner(scenario).run()
+
+
 def test_inline_assertions_isolate_consecutive_sends(tmp_path):
     scenario = tmp_path / "dialog.yaml"
     scenario.write_text(yaml.safe_dump({

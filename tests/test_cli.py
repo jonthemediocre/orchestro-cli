@@ -2,6 +2,7 @@
 
 import subprocess
 import sys
+import xml.etree.ElementTree as ET
 from pathlib import Path
 from unittest.mock import patch
 
@@ -140,9 +141,14 @@ def test_snapshot_cli_workflow(tmp_path):
     assert run("verify").returncode == 0
 
     scenario.write_text("command: [echo, changed]\nsteps: []\n")
-    mismatch = run("verify")
+    report = tmp_path / "mismatch.xml"
+    mismatch = run("verify", "--junit-xml", report)
     assert mismatch.returncode == 1
     assert "Output differs" in mismatch.stderr
+    assert b"\x1b" not in report.read_bytes()
+    failure = ET.parse(report).find(".//failure")
+    assert failure is not None
+    assert "Output differs" in failure.get("message")
     assert run("record").returncode == 1
     cancelled = run("update", "--snapshot-update-confirm", stdin="n\n")
     assert cancelled.returncode == 1

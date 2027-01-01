@@ -70,6 +70,7 @@ class ScenarioRunner:
             self.snapshot_engine = SnapshotEngine(
                 mode=self.snapshot_mode,
                 snapshot_dir=self.snapshot_dir,
+                enable_colors=False,
                 interactive_confirm=self.snapshot_interactive,
                 verbose=self.verbose,
             )
@@ -463,7 +464,6 @@ class ScenarioRunner:
             if step.screenshot:
                 await self._handle_screenshot(step.screenshot, step.timeout or timeout)
 
-        # Read remainder
             if not inline:
                 continue
 
@@ -476,12 +476,10 @@ class ScenarioRunner:
                 if step.has_assertions and index >= last_action:
                     # Include delayed output and the actual status at EOF.
                     self._finish_process(step.timeout or timeout)
-                elif step.has_assertions or sent:
-                    # A zero-width match leaves the bytes for a later expect.
-                    # Waiting for EOF here would consume that match.
-                    new_output = rf"(?s)(?=.{{{len(self.process.buffer) + 1}}})"
-                    self.process.expect([new_output, pexpect.TIMEOUT, pexpect.EOF], timeout=0.1)
-                    if self.process.eof():
+                elif step.has_assertions or (sent and index < len(steps) and not steps[index].expect):
+                    # Let an immediate expect read its own match. Otherwise
+                    # pexpect loops over all chunks under one total deadline.
+                    if self.process.expect([pexpect.EOF, pexpect.TIMEOUT], timeout=0.1) == 0:
                         self.process.close()
             if self.process.closed:
                 last_exit_code = self._exit_code()
