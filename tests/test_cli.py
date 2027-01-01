@@ -1,8 +1,9 @@
 """Tests for CLI entry point."""
 
+import subprocess
 import sys
 from pathlib import Path
-from unittest.mock import Mock, patch
+from unittest.mock import patch
 
 import pytest
 
@@ -33,10 +34,7 @@ steps: []
 """)
 
         with patch.object(sys, 'argv', ['orchestro', str(scenario_file), '--verbose']):
-            with patch('orchestro_cli.cli.ScenarioRunner') as mock_runner:
-                mock_instance = Mock()
-                mock_runner.return_value = mock_instance
-
+            with patch('orchestro_cli.cli.ScenarioRunner', autospec=True) as mock_runner:
                 main()
 
                 mock_runner.assert_called_once()
@@ -58,10 +56,7 @@ steps: []
             '--workspace',
             str(temp_workspace)
         ]):
-            with patch('orchestro_cli.cli.ScenarioRunner') as mock_runner:
-                mock_instance = Mock()
-                mock_runner.return_value = mock_instance
-
+            with patch('orchestro_cli.cli.ScenarioRunner', autospec=True) as mock_runner:
                 main()
 
                 mock_runner.assert_called_once()
@@ -78,10 +73,7 @@ steps: []
 """)
 
         with patch.object(sys, 'argv', ['orchestro', str(scenario_file)]):
-            with patch('orchestro_cli.cli.ScenarioRunner') as mock_runner:
-                mock_instance = Mock()
-                mock_runner.return_value = mock_instance
-
+            with patch('orchestro_cli.cli.ScenarioRunner', autospec=True) as mock_runner:
                 main()
 
                 captured = capsys.readouterr()
@@ -97,10 +89,8 @@ steps: []
 """)
 
         with patch.object(sys, 'argv', ['orchestro', str(scenario_file)]):
-            with patch('orchestro_cli.cli.ScenarioRunner') as mock_runner:
-                mock_instance = Mock()
-                mock_instance.run.side_effect = Exception("Test error")
-                mock_runner.return_value = mock_instance
+            with patch('orchestro_cli.cli.ScenarioRunner', autospec=True) as mock_runner:
+                mock_runner.return_value.run.side_effect = Exception("Test error")
 
                 with pytest.raises(SystemExit) as exc_info:
                     main()
@@ -121,3 +111,54 @@ steps: []
 
             captured = capsys.readouterr()
             assert "0.2.1" in captured.out
+
+
+def run_cli(scenario, *args, stdin=""):
+    return subprocess.run(
+        [sys.executable, "-m", "orchestro_cli.cli", "run", scenario, *args],
+        capture_output=True, text=True, input=stdin, timeout=10,
+    )
+
+
+def test_snapshot_cli_workflow(tmp_path):
+    scenario = tmp_path / "sample.yaml"
+    scenario.write_text("command: [echo, original]\nsteps: []\n")
+    snapshots = tmp_path / "snapshots"
+    snapshots.mkdir()
+
+    def run(mode, *args, stdin=""):
+        return run_cli(scenario, "--snapshot-dir", snapshots, "--snapshot", mode, *args, stdin=stdin)
+
+    missing = run("verify")
+    assert missing.returncode == 1
+    assert "No snapshot found" in missing.stderr
+    assert not list(snapshots.iterdir())
+
+    assert run("record").returncode == 0
+    stdout = snapshots / "sample" / "stdout.txt"
+    assert stdout.read_text() == "original\n"
+    assert run("verify").returncode == 0
+
+    scenario.write_text("command: [echo, changed]\nsteps: []\n")
+    mismatch = run("verify")
+    assert mismatch.returncode == 1
+    assert "Output differs" in mismatch.stderr
+    assert run("record").returncode == 1
+    cancelled = run("update", "--snapshot-update-confirm", stdin="n\n")
+    assert cancelled.returncode == 1
+    assert "Update cancelled" in cancelled.stderr
+    assert stdout.read_text() == "original\n"
+    assert run("update").returncode == 0
+    assert stdout.read_text() == "changed\n"
+    assert run("verify").returncode == 0
+
+
+def test_inline_assertion_cli(tmp_path):
+    scenario = tmp_path / "inline.yaml"
+    for expected, code in [("hello", 0), ("missing", 1)]:
+        scenario.write_text(f"command: [echo, hello]\nsteps:\n  - expect_contains: {expected}\n")
+        result = run_cli(scenario)
+        assert result.returncode == code
+        if code:
+            assert "Assertion failed: contains" in result.stderr
+            assert "missing" in result.stderr

@@ -9,6 +9,7 @@ scenario file.
 from __future__ import annotations
 
 import asyncio
+import io
 import json
 import os
 import platform
@@ -16,10 +17,11 @@ import re
 import shutil
 import sys
 import tempfile
+import time
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, List, Optional, TYPE_CHECKING
-import time
+from typing import Any, Dict, List, Optional, Union
 
 import pexpect
 import yaml
@@ -31,19 +33,9 @@ except ImportError:
     from sentinel_monitor import SentinelMonitor
     from junit_reporter import JUnitReporter, ScenarioTestResult
 
-if TYPE_CHECKING:
-    from orchestro_cli.snapshot import SnapshotMode
-
-
-@dataclass
-class ScenarioStep:
-    expect: Optional[str] = None
-    send: Optional[str] = None
-    control: Optional[str] = None
-    note: Optional[str] = None
-    timeout: Optional[float] = None
-    raw: bool = False
-    screenshot: Optional[str] = None
+from orchestro_cli.assertions import Assertion, AssertionEngine, AssertionType
+from orchestro_cli.parsing import ScenarioParser, Step as ScenarioStep
+from orchestro_cli.snapshot import SnapshotEngine, SnapshotMode
 
 
 @dataclass
@@ -62,7 +54,7 @@ class ScenarioRunner:
         workspace: Optional[Path] = None,
         verbose: bool = False,
         junit_xml_path: Optional[Path] = None,
-        snapshot_mode: Optional[SnapshotMode] = None,
+        snapshot_mode: Optional[Union[SnapshotMode, str]] = None,
         snapshot_dir: Optional[Path] = None,
         snapshot_interactive: bool = False,
     ) -> None:
@@ -70,9 +62,17 @@ class ScenarioRunner:
         self.verbose = verbose
         self.workspace = workspace.resolve() if workspace else None
         self.junit_xml_path = junit_xml_path
-        self.snapshot_mode = snapshot_mode
+        self.snapshot_mode = SnapshotMode(snapshot_mode) if snapshot_mode is not None else None
         self.snapshot_dir = Path(snapshot_dir) if snapshot_dir else Path(".snapshots")
         self.snapshot_interactive = snapshot_interactive
+        self.snapshot_engine = None
+        if self.snapshot_mode is not None:
+            self.snapshot_engine = SnapshotEngine(
+                mode=self.snapshot_mode,
+                snapshot_dir=self.snapshot_dir,
+                interactive_confirm=self.snapshot_interactive,
+                verbose=self.verbose,
+            )
         self.spec = self._load_spec()
         self.process: Optional[pexpect.spawn] = None
         # Initialize sentinel monitor with cross-platform temp directory
@@ -110,23 +110,7 @@ class ScenarioRunner:
         return env
 
     def _parse_steps(self) -> List[ScenarioStep]:
-        steps: List[ScenarioStep] = []
-        for raw in self.spec.get("steps", []):
-            # Support both "expect" and "pattern" for compatibility
-            expect_pattern = raw.get("expect") or raw.get("pattern")
-
-            steps.append(
-                ScenarioStep(
-                    expect=expect_pattern,
-                    send=raw.get("send"),
-                    control=raw.get("control"),
-                    note=raw.get("note"),
-                    timeout=raw.get("timeout"),
-                    raw=bool(raw.get("raw", False)),
-                    screenshot=raw.get("screenshot"),
-                )
-            )
-        return steps
+        return ScenarioParser()._parse_steps(self.spec.get("steps", []))
 
     def _parse_validations(self) -> List[Validation]:
         validations: List[Validation] = []
@@ -232,6 +216,14 @@ class ScenarioRunner:
                     errors.append(f"Step {i}: Invalid regex pattern '{step.expect}': {e}")
                     print(f"[DRY RUN]   {i}. ❌ Invalid expect pattern: '{step.expect}' - {e}")
                     continue
+
+            if step.expect_regex is not None:
+                step_desc.append(f"Assert regex: {step.expect_regex!r}")
+                try:
+                    re.compile(step.expect_regex)
+                except (re.error, TypeError) as e:
+                    errors.append(f"Step {i}: Invalid expect_regex {step.expect_regex!r}: {e}")
+                    print(f"[DRY RUN]   {i}. ❌ {errors[-1]}")
 
             if step.send is not None:
                 step_desc.append(f"Send: '{step.send}'{' (raw)' if step.raw else ''}")
@@ -369,7 +361,22 @@ class ScenarioRunner:
         env = self._prepare_env()
         timeout = float(self.spec.get("timeout", 30))
 
-        # Clear sentinel file before starting
+        steps = self._parse_steps()
+        inline = any(step.has_assertions for step in steps)
+        # A bare interactive bash stays alive between commands. Use its prompt
+        # to delimit command output and capture $? without sending extra input.
+        shell_prompt = None
+        if (
+            inline and len(command) == 1 and Path(command[0]).name == "bash"
+            and any(step.send is not None for step in steps)
+            and not any(step.expect or step.raw or step.control for step in steps)
+            and "PS1" not in self.spec.get("env", {})
+        ):
+            marker = uuid.uuid4().hex
+            shell_prompt = marker + r"(\d+)__"
+            env["PS1"] = marker + "${?}__"
+            command = [command[0], "--norc"]
+
         self.sentinel_monitor.clear()
 
         self._log(f"Spawning command: {' '.join(command)}")
@@ -384,34 +391,65 @@ class ScenarioRunner:
             echo=False  # Don't echo input back
         )
 
-        # Give Textual app time to initialize properly
-        await asyncio.sleep(2)
-
-        # Debug: Check if process is alive
-        if not self.process.isalive():
-            self._log(f"ERROR: Process died during initialization")
-            self._log(f"Exit status: {self.process.exitstatus}")
-            self._log(f"Signal status: {self.process.signalstatus}")
-            raise RuntimeError("Process failed to start")
-
-        self._log(f"Process is alive and ready")
-
-        # Try to read any initial output
+        output = io.StringIO()
+        self.process.logfile_read = output
         try:
-            before = self.process.before or ""
-            after = self.process.after or ""
-            if before or after:
-                self._log(f"Initial output - Before: {before[:100] if before else 'None'}")
-                self._log(f"Initial output - After: {after[:100] if after else 'None'}")
-        except:
-            pass
+            await self._execute_steps(steps, timeout, output, inline, shell_prompt)
+            if not self.process.closed:
+                if shell_prompt:
+                    self.process.sendeof()
+                self._finish_process(timeout)
+        finally:
+            self.process.close()
+            self.sentinel_monitor.cleanup()
 
-        steps = self._parse_steps()
-        for step in steps:
+        self._run_validations(env)
+        if self.snapshot_engine is not None:
+            stdout = output.getvalue()
+            if shell_prompt:
+                stdout = re.sub(shell_prompt, "", stdout)
+            result = self.snapshot_engine.process_output(
+                scenario_name=self.spec.get("name", self.scenario_path.stem),
+                stdout=stdout.replace("\r\n", "\n"),
+                stderr="",
+                exit_code=self._exit_code(),
+            )
+            if not result.passed:
+                raise AssertionError(f"Snapshot {self.snapshot_mode.value} failed: {result.message}")
+
+    def _finish_process(self, timeout: float) -> None:
+        if self.process.expect([pexpect.EOF, pexpect.TIMEOUT], timeout=timeout) == 1:
+            self._log("Process timed out waiting for EOF; continuing to validations")
+        self.process.close()
+
+    def _exit_code(self) -> int:
+        if self.process.exitstatus is not None:
+            return self.process.exitstatus
+        return -self.process.signalstatus
+
+    async def _execute_steps(
+        self, steps: List[ScenarioStep], timeout: float, output: io.StringIO,
+        inline: bool, shell_prompt: Optional[str],
+    ) -> None:
+        engine = AssertionEngine(fail_fast=False, verbose=self.verbose)
+        last_output = ""
+        last_exit_code = None
+        if shell_prompt:
+            self.process.expect(shell_prompt)
+        last_action = max(
+            (i for i, step in enumerate(steps, 1) if step.step_type != "note"),
+            default=0,
+        )
+        for index, step in enumerate(steps, 1):
+            start = output.tell()
+            sent = bool(step.control) or step.send is not None
             if step.note:
                 self._log(step.note)
+            buffered = self.process.buffer if step.expect and inline else ""
             if step.expect:
                 await self._handle_expect(step.expect, step.timeout or timeout)
+            if sent:
+                start = output.tell()
             if step.control:
                 self._log(f"Sending control: {step.control}")
                 self.process.sendcontrol(step.control)
@@ -426,15 +464,55 @@ class ScenarioRunner:
                 await self._handle_screenshot(step.screenshot, step.timeout or timeout)
 
         # Read remainder
-        try:
-            self.process.expect(pexpect.EOF)
-        except pexpect.exceptions.TIMEOUT:
-            self._log("Process timed out waiting for EOF; continuing to validations")
+            if not inline:
+                continue
 
-        # Cleanup sentinel file
-        self.sentinel_monitor.cleanup()
+            if shell_prompt and sent:
+                if self.process.expect([shell_prompt, pexpect.EOF], timeout=step.timeout or timeout) == 0:
+                    last_exit_code = int(self.process.match.group(1))
+                else:
+                    self.process.close()
+            elif not shell_prompt and not self.process.closed:
+                if step.has_assertions and index >= last_action:
+                    # Include delayed output and the actual status at EOF.
+                    self._finish_process(step.timeout or timeout)
+                elif step.has_assertions or sent:
+                    # A zero-width match leaves the bytes for a later expect.
+                    # Waiting for EOF here would consume that match.
+                    new_output = rf"(?s)(?=.{{{len(self.process.buffer) + 1}}})"
+                    self.process.expect([new_output, pexpect.TIMEOUT, pexpect.EOF], timeout=0.1)
+                    if self.process.eof():
+                        self.process.close()
+            if self.process.closed:
+                last_exit_code = self._exit_code()
 
-        self._run_validations(env)
+            delta = output.getvalue()[start:]
+            if shell_prompt:
+                delta = re.sub(shell_prompt, "", delta)
+            if step.expect and not sent and buffered:
+                # Include text already read ahead while draining the previous send.
+                delta = buffered + delta
+            if sent or step.expect:
+                last_output = delta
+            else:
+                last_output += delta
+
+            if step.has_assertions:
+                normalized = last_output.replace("\r\n", "\n")
+                assertions = [
+                    Assertion(
+                        assertion_type=AssertionType(item["type"]),
+                        expected=item["expected"],
+                        actual=last_exit_code if item["type"] == "code" else normalized,
+                    )
+                    for item in step.assertions
+                ]
+                failures = [
+                    result.format_failure() for result in engine.validate_all(assertions)
+                    if not result.passed
+                ]
+                if failures:
+                    raise AssertionError(f"Step {index} inline assertion failed:\n" + "\n".join(failures))
 
     async def _handle_expect(self, pattern: str, timeout: float) -> None:
         """Handle expect step with sentinel monitoring support.

@@ -1,8 +1,8 @@
 """Tests for ScenarioRunner."""
 
+import json
 import os
 from pathlib import Path
-from unittest.mock import Mock, patch
 
 import pytest
 import yaml
@@ -301,3 +301,89 @@ class TestScenarioRunner:
 
         with pytest.raises(ValueError, match="Scenario missing 'command'"):
             runner.run()
+
+
+def test_snapshot_runner_captures_expect_and_eof(tmp_path):
+    scenario = tmp_path / "dialog.yaml"
+    scenario.write_text(yaml.safe_dump({
+        "name": "exchange",
+        "command": ["sh", "-c", 'echo ready; read reply; echo "$reply"; exit 7'],
+        "steps": [{"expect": "ready"}, {"send": "answer"}],
+    }))
+    runner = ScenarioRunner(scenario, snapshot_mode="record", snapshot_dir=tmp_path)
+    runner.run()
+    snapshot = tmp_path / "exchange"
+    assert (snapshot / "stdout.txt").read_text() == "ready\nanswer\n"
+    assert json.loads((snapshot / "metadata.json").read_text())["exit_code"] == 7
+    assert runner.process.closed
+
+
+@pytest.mark.parametrize("field,good,bad", [
+    ("expect_contains", "key", "absent"),
+    ("expect_output", '{"key":42}', "other"),
+    ("expect_regex", r"key.*\d+", r"^no"),
+    ("expect_not_contains", "error", "key"),
+    ("expect_lines", 1, 0),
+    ("expect_json", {"key": 42}, {"key": 0}),
+    ("expect_code", 7, 0),
+])
+def test_inline_assertion_runner(tmp_path, field, good, bad):
+    scenario = tmp_path / "check.yaml"
+
+    def runner(value):
+        scenario.write_text(yaml.safe_dump({
+            "command": ["sh", "-c", """echo '{"key":42}'; exit 7"""],
+            "steps": [{field: value}],
+        }))
+        return ScenarioRunner(scenario)
+
+    runner(good).run()
+    failing = runner(bad)
+    with pytest.raises(AssertionError, match="Step 1 inline assertion failed"):
+        failing.run()
+    assert failing.process.closed
+
+
+def test_inline_assertions_same_step_and_follow_up(tmp_path):
+    scenario = tmp_path / "shell.yaml"
+    scenario.write_text(yaml.safe_dump({
+        "command": "bash",
+        "steps": [
+            {"send": "echo first", "expect_output": "first"},
+            {"send": "echo second; false"},
+            {"expect_output": "second", "expect_not_contains": "first"},
+            {"expect_code": 1},
+            {"send": "true", "expect_code": 0, "expect_output": ""},
+        ],
+    }))
+    ScenarioRunner(scenario).run()
+
+
+def test_inline_assertion_invalid_regex(tmp_path):
+    scenario = tmp_path / "invalid.yaml"
+    scenario.write_text("command: echo\nsteps:\n  - expect_regex: '['\n")
+    result = ScenarioRunner(scenario).validate()
+    assert not result["valid"]
+    assert any("expect_regex" in error for error in result["errors"])
+
+
+def test_inline_assertion_read_ahead_and_delayed_eof(tmp_path):
+    scenario = tmp_path / "dialog.yaml"
+    scenario.write_text(yaml.safe_dump({
+        "command": ["sh", "-c", "read x; echo ready; sleep 0.2; echo done"],
+        "steps": [{"send": "start"}, {"expect": "ready", "expect_output": "ready\ndone"}],
+    }))
+    ScenarioRunner(scenario).run()
+
+
+def test_inline_assertions_isolate_consecutive_sends(tmp_path):
+    scenario = tmp_path / "dialog.yaml"
+    scenario.write_text(yaml.safe_dump({
+        "command": ["sh", "-c", 'while read x; do echo "$x"; done'],
+        "steps": [
+            {"send": "one", "expect_output": "one"},
+            {"send": "two", "expect_output": "two"},
+            {"control": "d", "expect_code": 0},
+        ],
+    }))
+    ScenarioRunner(scenario).run()
